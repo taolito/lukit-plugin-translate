@@ -27,6 +27,7 @@ import {
 } from "./services/providers";
 import {
   DEFAULT_SETTINGS,
+  LOCAL_STORAGE_KEY,
   loadSettings,
   saveSettings,
   type ProviderId,
@@ -61,7 +62,6 @@ export const App: React.FC = () => {
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   const seqRef = useRef(0);
-  const saveTimerRef = useRef<number | null>(null);
   const topBarRef = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const lastReportedHeightRef = useRef<number>(0);
@@ -116,12 +116,41 @@ export const App: React.FC = () => {
       setQuery(paramQ);
     }
 
-    loadSettings(lukit).then((loaded) => {
-      setSettings(loaded);
-      setSettingsLoaded(true);
-    });
+    const refreshSettings = () => {
+      loadSettings(lukit)
+        .then((loaded) => {
+          setSettings(loaded);
+          setSettingsLoaded(true);
+        })
+        .catch(() => {
+          setSettingsLoaded(true);
+        });
+    };
+
+    refreshSettings();
+
+    // 当从插件详情独立设置页修改配置后切回主插件（LRU 保活实例唤醒），立即重新同步最新配置
+    const onMessage = (event: MessageEvent) => {
+      const msg = event.data;
+      if (msg && typeof msg === "object" && msg.type === "lukit:lifecycle" && msg.state === "shown") {
+        refreshSettings();
+      }
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === LOCAL_STORAGE_KEY) {
+        refreshSettings();
+      }
+    };
+    const onFocus = () => refreshSettings();
+
+    window.addEventListener("message", onMessage);
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", onFocus);
 
     return () => {
+      window.removeEventListener("message", onMessage);
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", onFocus);
       offTheme();
       offInput();
       offRoute();
@@ -129,15 +158,17 @@ export const App: React.FC = () => {
     };
   }, [lukit]);
 
+  // 每次切换到设置视图时同步一次最新配置，避免显示保活缓存旧状态
+  useEffect(() => {
+    if (view === "settings") {
+      loadSettings(lukit).then(setSettings).catch(() => {});
+    }
+  }, [view, lukit]);
+
   const handleSettingsChange = useCallback(
     (next: TranslateSettings) => {
       setSettings(next);
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-      }
-      saveTimerRef.current = window.setTimeout(() => {
-        saveSettings(lukit, next).catch(() => {});
-      }, 250);
+      saveSettings(lukit, next).catch(() => {});
     },
     [lukit]
   );

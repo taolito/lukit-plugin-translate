@@ -85,7 +85,7 @@ export const DEFAULT_SETTINGS: TranslateSettings = {
   },
 };
 
-const LOCAL_STORAGE_KEY = "lukit-plugin-translate:settings:v1";
+export const LOCAL_STORAGE_KEY = "lukit-plugin-translate:settings:v1";
 
 /** 参与宿主 AES-256-GCM 同步加密的敏感密钥字段路径 */
 const SECRET_FIELDS = [
@@ -178,31 +178,33 @@ export async function loadSettings(lukit: LukitClient): Promise<TranslateSetting
   return structuredClone(DEFAULT_SETTINGS);
 }
 
-export async function saveSettings(
+let saveChain: Promise<void> = Promise.resolve();
+
+export function saveSettings(
   lukit: LukitClient,
   settings: TranslateSettings
 ): Promise<void> {
-  const payload = settings as unknown as Record<string, unknown>;
-  let savedToHost = false;
-
+  const snapshot = structuredClone(settings);
   try {
-    await lukit.sync.write(payload, SECRET_FIELDS);
-    savedToHost = true;
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(snapshot));
   } catch {
-    // ignore and fallback
+    // ignore
   }
 
-  if (!savedToHost) {
+  const run = async () => {
+    const payload = snapshot as unknown as Record<string, unknown>;
+    try {
+      await lukit.sync.write(payload, SECRET_FIELDS);
+    } catch {
+      // ignore and still write fs fallback
+    }
     try {
       await lukit.fs.write(payload);
     } catch {
       // ignore in standalone web preview
     }
-  }
+  };
 
-  try {
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(settings));
-  } catch {
-    // ignore
-  }
+  saveChain = saveChain.then(run, run);
+  return saveChain;
 }

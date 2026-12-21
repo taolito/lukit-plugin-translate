@@ -60,7 +60,7 @@ export const PROVIDERS: ProviderMeta[] = [
     shortName: "Bing",
     category: "free",
     badge: "免密钥 · 国内直连",
-    summary: "通过 Edge 翻译公共接口免密钥调用，国内网络可直接访问，响应迅速。",
+    summary: "通过微软必应翻译网页接口（ttranslatev3）免密钥调用，国内直连可用。",
     requiresKey: false,
     fields: [],
   },
@@ -372,8 +372,18 @@ const BROWSER_HEADERS: Record<string, string> = {
   "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 };
 
-// 缓存 Edge Bing Token（约 7 分钟有效）
-let bingTokenCache: { token: string; expiresAt: number } | null = null;
+// 缓存微软必应网页翻译鉴权上下文（IG / IID / key / token / Cookie，约 25 分钟有效）
+interface BingWebAuth {
+  baseUrl: string;
+  ig: string;
+  iid: string;
+  key: string;
+  token: string;
+  cookie?: string;
+  count: number;
+  expiresAt: number;
+}
+let bingAuthCache: BingWebAuth | null = null;
 
 // Google 端点限流冷却表（命中 429/403 后冷却 90 秒，自动切换其他端点）
 const googleEndpointCooldown = new Map<string, number>();
@@ -533,62 +543,148 @@ async function translateGoogleFree(
   );
 }
 
+function extractCookieHeader(headers: Record<string, string>): string | undefined {
+  const raw = headers["set-cookie"] || headers["Set-Cookie"];
+  if (!raw) return undefined;
+  // 提取各 cookie 的 name=value 部分
+  const pairs = raw
+    .split(/,(?=\s*[A-Za-z0-9_.-]+=)/)
+    .map((part) => part.split(";")[0]?.trim())
+    .filter(Boolean);
+  return pairs.length > 0 ? pairs.join("; ") : undefined;
+}
+
+async function fetchBingWebAuth(
+  lukit: LukitClient,
+  bases: string[]
+): Promise<BingWebAuth> {
+  let lastErr = "Bing 翻译获取网页鉴权失败";
+  for (const baseUrl of bases) {
+    try {
+      const res = await httpRequest(lukit, {
+        url: `${baseUrl}/translator`,
+        method: "GET",
+        headers: {
+          ...BROWSER_HEADERS,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        timeoutMs: 12000,
+      });
+      if (!res.ok || !res.body) {
+        lastErr = `Bing 翻译页面请求失败 (HTTP ${res.status})`;
+        continue;
+      }
+      const igMatch = res.body.match(/IG:"([A-Za-z0-9]+)"/);
+      const iidMatch = res.body.match(/data-iid="([^"]+)"/);
+      const abuseMatch = res.body.match(
+        /params_AbusePreventionHelper\s*=\s*\[(\d+)\s*,\s*"([^"]+)"(?:\s*,\s*(\d+))?/
+      );
+      if (!igMatch || !abuseMatch) {
+        lastErr = "Bing 翻译页面未解析到有效鉴权参数（可能触发了风控验证）";
+        continue;
+      }
+      const ttlMs = abuseMatch[3] ? Math.min(Number(abuseMatch[3]) * 0.8, 25 * 60 * 1000) : 25 * 60 * 1000;
+      return {
+        baseUrl,
+        ig: igMatch[1],
+        iid: iidMatch?.[1] || "translator.5028",
+        key: abuseMatch[1],
+        token: abuseMatch[2],
+        cookie: extractCookieHeader(res.headers),
+        count: 0,
+        expiresAt: Date.now() + Math.max(5 * 60 * 1000, ttlMs),
+      };
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+  throw new Error(lastErr);
+}
+
 async function translateBingFree(
   lukit: LukitClient,
   text: string,
   targetLang: LanguageCode
 ): Promise<{ text: string; detectedSource?: string }> {
-  const now = Date.now();
-  if (!bingTokenCache || bingTokenCache.expiresAt <= now) {
-    const authRes = await httpRequest(lukit, {
-      url: "https://edge.microsoft.com/translate/auth",
-      method: "GET",
-      headers: BROWSER_HEADERS,
-    });
-    if (!authRes.ok || !authRes.body.trim()) {
-      throw new Error(`Bing 翻译获取令牌失败 (HTTP ${authRes.status})`);
+  const tl = mapLangCode("bing_free", targetLang);
+  const hostOrder = ["https://cn.bing.com", "https://www.bing.com"];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const now = Date.now();
+    if (!bingAuthCache || bingAuthCache.expiresAt <= now) {
+      const bases = attempt === 0 ? hostOrder : [...hostOrder].reverse();
+      bingAuthCache = await fetchBingWebAuth(lukit, bases);
     }
-    bingTokenCache = {
-      token: authRes.body.trim(),
-      expiresAt: now + 7 * 60 * 1000,
+
+    const auth = bingAuthCache;
+    auth.count += 1;
+    const url = `${auth.baseUrl}/ttranslatev3?isVertical=1&IG=${encodeURIComponent(auth.ig)}&IID=${encodeURIComponent(`${auth.iid}.${auth.count}`)}`;
+    const body = new URLSearchParams({
+      fromLang: "auto-detect",
+      text,
+      to: tl,
+      token: auth.token,
+      key: auth.key,
+      tryFetchingGenderDebiasedTranslations: "true",
+    }).toString();
+
+    const headers: Record<string, string> = {
+      ...BROWSER_HEADERS,
+      "Content-Type": "application/x-www-form-urlencoded",
+      Origin: auth.baseUrl,
+      Referer: `${auth.baseUrl}/translator`,
+    };
+    if (auth.cookie) {
+      headers.Cookie = auth.cookie;
+    }
+
+    const res = await httpRequest(lukit, {
+      url,
+      method: "POST",
+      headers,
+      body,
+      timeoutMs: 12000,
+    });
+
+    if (res.status === 401 || res.status === 403 || res.status === 404) {
+      bingAuthCache = null;
+      if (attempt === 0) continue;
+      throw new Error(`Bing 翻译请求失败 (HTTP ${res.status})`);
+    }
+    if (!res.ok) {
+      bingAuthCache = null;
+      if (attempt === 0) continue;
+      throw new Error(`Bing 翻译请求失败 (HTTP ${res.status})`);
+    }
+
+    const parsed = parseJsonSafe<unknown>(res.body, "Bing 翻译");
+    if (!Array.isArray(parsed)) {
+      const errObj = parsed as { statusCode?: number; errorMessage?: string; ShowCaptcha?: boolean };
+      bingAuthCache = null;
+      if (attempt === 0) continue;
+      if (errObj.ShowCaptcha) {
+        throw new Error("Bing 翻译触发了人机验证，请稍后重试或切换其他翻译引擎");
+      }
+      throw new Error(
+        errObj.errorMessage || `Bing 翻译返回异常状态 (${errObj.statusCode ?? "unknown"})`
+      );
+    }
+
+    const first = parsed[0] as {
+      detectedLanguage?: { language?: string };
+      translations?: Array<{ text?: string }>;
+    };
+    const translated = first?.translations?.[0]?.text;
+    if (!translated) {
+      throw new Error("Bing 翻译未返回有效译文");
+    }
+    return {
+      text: translated,
+      detectedSource: first?.detectedLanguage?.language,
     };
   }
 
-  const tl = mapLangCode("bing_free", targetLang);
-  const url = `https://api-edge.cognitive.microsofttranslator.com/translate?from=&to=${encodeURIComponent(tl)}&api-version=3.0`;
-  const res = await httpRequest(lukit, {
-    url,
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${bingTokenCache.token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify([{ Text: text }]),
-  });
-
-  if (res.status === 401) {
-    bingTokenCache = null;
-    throw new Error("Bing 翻译令牌已过期，请重试");
-  }
-  if (!res.ok) {
-    throw new Error(`Bing 翻译请求失败 (HTTP ${res.status})`);
-  }
-
-  const data = parseJsonSafe<
-    Array<{
-      detectedLanguage?: { language?: string };
-      translations?: Array<{ text?: string }>;
-    }>
-  >(res.body, "Bing 翻译");
-
-  const translated = data[0]?.translations?.[0]?.text;
-  if (!translated) {
-    throw new Error("Bing 翻译未返回有效译文");
-  }
-  return {
-    text: translated,
-    detectedSource: data[0]?.detectedLanguage?.language,
-  };
+  throw new Error("Bing 翻译请求失败，请稍后重试");
 }
 
 async function translateMyMemory(
@@ -896,9 +992,6 @@ async function translateVolcengine(
     body: payload,
   });
 
-  if (!res.ok) {
-    throw new Error(`火山翻译请求失败 (HTTP ${res.status})`);
-  }
   const data = parseJsonSafe<{
     TranslationList?: Array<{
       Translation?: string;
@@ -911,6 +1004,9 @@ async function translateVolcengine(
     throw new Error(
       `火山翻译错误 (${data.ResponseMetadata.Error.Code}): ${data.ResponseMetadata.Error.Message}`
     );
+  }
+  if (!res.ok) {
+    throw new Error(`火山翻译请求失败 (HTTP ${res.status})`);
   }
   const item = data.TranslationList?.[0];
   if (!item?.Translation) {
@@ -947,13 +1043,13 @@ async function translateCaiyun(
       detect: true,
     }),
   });
-  if (!res.ok) {
-    throw new Error(`彩云小译请求失败 (HTTP ${res.status})`);
-  }
   const data = parseJsonSafe<{
     target?: string[];
     message?: string;
   }>(res.body, "彩云小译");
+  if (!res.ok) {
+    throw new Error(data.message ? `彩云小译错误 (HTTP ${res.status}): ${data.message}` : `彩云小译请求失败 (HTTP ${res.status})`);
+  }
 
   if (!data.target?.[0]) {
     throw new Error(data.message || "彩云小译未返回有效译文");

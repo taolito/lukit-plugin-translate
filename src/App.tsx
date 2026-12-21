@@ -56,6 +56,9 @@ export const App: React.FC = () => {
 
   const seqRef = useRef(0);
   const saveTimerRef = useRef<number | null>(null);
+  const topBarRef = useRef<HTMLElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const lastReportedHeightRef = useRef<number>(0);
 
   // 初始化主题、设置与宿主事件订阅
   useEffect(() => {
@@ -142,6 +145,45 @@ export const App: React.FC = () => {
       ),
     [query, settings.nativeLang, settings.targetLang, directionMode]
   );
+
+  // 自适应上报内容高度给宿主（兼容未来宿主 lukit:resize 协议，无副作用）
+  useEffect(() => {
+    if (!inLukitHost || typeof ResizeObserver === "undefined") return;
+    let rafId = 0;
+
+    const reportHeight = () => {
+      rafId = 0;
+      let targetHeight = 430;
+      if (view === "translate") {
+        const topH = topBarRef.current?.getBoundingClientRect().height ?? 49;
+        const contentH = contentRef.current?.scrollHeight ?? 180;
+        // 顶部栏 + 内容区 + 上下内边距 (14 + 18)
+        targetHeight = Math.ceil(topH + contentH + 34);
+      } else {
+        targetHeight = 430;
+      }
+      const clamped = Math.max(180, Math.min(560, targetHeight));
+      if (clamped !== lastReportedHeightRef.current) {
+        lastReportedHeightRef.current = clamped;
+        window.parent.postMessage({ type: "lukit:resize", height: clamped }, "*");
+      }
+    };
+
+    const scheduleReport = () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(reportHeight);
+    };
+
+    scheduleReport();
+    const ro = new ResizeObserver(scheduleReport);
+    if (contentRef.current) ro.observe(contentRef.current);
+    if (topBarRef.current) ro.observe(topBarRef.current);
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [inLukitHost, view, query, runs]);
 
   // 实时防抖自动翻译
   useEffect(() => {
@@ -299,7 +341,7 @@ export const App: React.FC = () => {
   return (
     <main className="app-shell">
       {/* 极简顶部状态栏 */}
-      <header className="top-bar">
+      <header ref={topBarRef} className="top-bar">
         <div className="top-bar-left">
           <button
             type="button"
@@ -378,6 +420,7 @@ export const App: React.FC = () => {
 
       {/* 翻译结果主体 */}
       <section className="result-stage">
+        <div ref={contentRef}>
         {!query.trim() ? (
           <div className="empty-state">
             <div className="empty-icon">
@@ -506,6 +549,7 @@ export const App: React.FC = () => {
             })}
           </div>
         )}
+        </div>
       </section>
     </main>
   );

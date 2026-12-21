@@ -157,6 +157,30 @@ export const PROVIDERS: ProviderMeta[] = [
     },
   },
   {
+    id: "aliyun",
+    name: "阿里云机器翻译（通用版）",
+    shortName: "阿里云翻译",
+    category: "domestic",
+    badge: "国内 · 100万字/月免费",
+    summary: "阿里云官方通用版机器翻译，覆盖 200+ 语种，每月 100 万字符免费额度，采用官方 ACS3-HMAC-SHA256 签名。",
+    requiresKey: true,
+    fields: [
+      { key: "accessKeyId", label: "AccessKey ID (AK)", placeholder: "LTAIxxxxxxxxxxxxxxxx" },
+      { key: "accessKeySecret", label: "AccessKey Secret (SK)", placeholder: "输入阿里云 AccessKey Secret", secret: true },
+    ],
+    tutorial: {
+      freeQuota: "通用版每月赠送 100 万字符免费额度（主账号与 RAM 子账号共享），超出后按 50 元 / 百万字符计费。",
+      consoleUrl: "https://ram.console.aliyun.com/manage/ak",
+      consoleLabel: "打开阿里云 AccessKey 管理",
+      steps: [
+        "登录阿里云控制台，搜索并进入「机器翻译」产品页，点击开通「通用版机器翻译」。",
+        "前往「RAM 访问控制 → AccessKey 管理」（建议创建 RAM 子账号并授予 AliyunMTFullAccess 或 alimt:TranslateGeneral 权限）。",
+        "点击「创建 AccessKey」，立即复制保存 AccessKey ID 与 AccessKey Secret。",
+        "将 AK 与 SK 填入下方保存，点击「测试连通性」即可开始使用（插件已内置 OpenAPI V3 签名）。",
+      ],
+    },
+  },
+  {
     id: "volcengine",
     name: "火山翻译（字节跳动）",
     shortName: "火山翻译",
@@ -993,6 +1017,104 @@ async function translateTencent(
   return { text: translated, detectedSource: data.Response?.Source };
 }
 
+async function translateAliyun(
+  lukit: LukitClient,
+  text: string,
+  targetLang: LanguageCode,
+  creds: ProviderCredentials
+): Promise<{ text: string; detectedSource?: string }> {
+  const accessKeyId = creds.aliyun?.accessKeyId?.trim();
+  const accessKeySecret = creds.aliyun?.accessKeySecret?.trim();
+  if (!accessKeyId || !accessKeySecret) {
+    throw new Error("请先在设置中配置阿里云 AccessKey ID 与 AccessKey Secret");
+  }
+
+  const host = "mt.aliyuncs.com";
+  const action = "TranslateGeneral";
+  const version = "2018-10-12";
+  const contentType = "application/x-www-form-urlencoded";
+  const xAcsDate = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const nonce = `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}${Math.random().toString(16).slice(2)}`.slice(0, 32);
+
+  const body = new URLSearchParams({
+    FormatType: "text",
+    SourceLanguage: "auto",
+    TargetLanguage: mapLangCode("aliyun", targetLang),
+    SourceText: text,
+    Scene: "general",
+  }).toString();
+
+  const hashedPayload = await sha256Hex(body);
+  const signedHeaders =
+    "content-type;host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version";
+  const canonicalHeaders = [
+    `content-type:${contentType}`,
+    `host:${host}`,
+    `x-acs-action:${action}`,
+    `x-acs-content-sha256:${hashedPayload}`,
+    `x-acs-date:${xAcsDate}`,
+    `x-acs-signature-nonce:${nonce}`,
+    `x-acs-version:${version}`,
+    "",
+  ].join("\n");
+
+  const canonicalRequest = [
+    "POST",
+    "/",
+    "",
+    canonicalHeaders,
+    signedHeaders,
+    hashedPayload,
+  ].join("\n");
+
+  const hashedCanonicalRequest = await sha256Hex(canonicalRequest);
+  const stringToSign = `ACS3-HMAC-SHA256\n${hashedCanonicalRequest}`;
+  const signature = await hmacSha256Hex(accessKeySecret, stringToSign);
+  const authorization = `ACS3-HMAC-SHA256 Credential=${accessKeyId},SignedHeaders=${signedHeaders},Signature=${signature}`;
+
+  const res = await httpRequest(lukit, {
+    url: `https://${host}/`,
+    method: "POST",
+    headers: {
+      "Content-Type": contentType,
+      "x-acs-action": action,
+      "x-acs-version": version,
+      "x-acs-date": xAcsDate,
+      "x-acs-signature-nonce": nonce,
+      "x-acs-content-sha256": hashedPayload,
+      Authorization: authorization,
+    },
+    body,
+  });
+
+  const data = parseJsonSafe<{
+    Code?: string | number;
+    Message?: string;
+    Data?: {
+      Translated?: string;
+      DetectedLanguage?: string;
+      WordCount?: string;
+    };
+  }>(res.body, "阿里云翻译");
+
+  if (data.Code !== undefined && String(data.Code) !== "200") {
+    throw new Error(
+      `阿里云翻译错误 (${data.Code}): ${data.Message || "请检查 AccessKey 权限或服务开通状态"}`
+    );
+  }
+  if (!res.ok) {
+    throw new Error(`阿里云翻译请求失败 (HTTP ${res.status})`);
+  }
+  const translated = data.Data?.Translated;
+  if (!translated) {
+    throw new Error("阿里云翻译未返回有效译文");
+  }
+  return {
+    text: translated,
+    detectedSource: data.Data?.DetectedLanguage,
+  };
+}
+
 async function translateVolcengine(
   lukit: LukitClient,
   text: string,
@@ -1300,6 +1422,9 @@ export async function translateWithProvider(
       break;
     case "tencent":
       out = await translateTencent(lukit, text, targetLang, creds);
+      break;
+    case "aliyun":
+      out = await translateAliyun(lukit, text, targetLang, creds);
       break;
     case "volcengine":
       out = await translateVolcengine(lukit, text, targetLang, creds);

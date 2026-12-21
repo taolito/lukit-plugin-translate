@@ -243,6 +243,25 @@ export function mapLangCode(
       };
       return m[lang] ?? "en";
     }
+    case "aliyun": {
+      const m: Record<LanguageCode, string> = {
+        "zh-CN": "zh",
+        "zh-TW": "zh-tw",
+        en: "en",
+        ja: "ja",
+        ko: "ko",
+        fr: "fr",
+        de: "de",
+        es: "es",
+        ru: "ru",
+        pt: "pt",
+        it: "it",
+        ar: "ar",
+        th: "th",
+        vi: "vi",
+      };
+      return m[lang] ?? "en";
+    }
     case "volcengine": {
       const m: Record<LanguageCode, string> = {
         "zh-CN": "zh",

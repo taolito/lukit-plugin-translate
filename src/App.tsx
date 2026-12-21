@@ -485,7 +485,7 @@ export const App: React.FC = () => {
                 onClick={() => setView("settings")}
               >
                 <Settings size={13} />
-                <span>配置翻译 API（12 款引擎）</span>
+                <span>配置翻译 API（13 款引擎）</span>
               </button>
             </div>
           </div>

@@ -8,6 +8,7 @@ export type ProviderId =
   | "baidu"
   | "youdao"
   | "tencent"
+  | "aliyun"
   | "volcengine"
   | "caiyun"
   | "deepl"
@@ -33,6 +34,10 @@ export interface ProviderCredentials {
     secretId?: string;
     secretKey?: string;
     region?: string;
+  };
+  aliyun?: {
+    accessKeyId?: string;
+    accessKeySecret?: string;
   };
   volcengine?: {
     accessKeyId?: string;
@@ -92,6 +97,7 @@ const SECRET_FIELDS = [
   "credentials.baidu.secretKey",
   "credentials.youdao.appSecret",
   "credentials.tencent.secretKey",
+  "credentials.aliyun.accessKeySecret",
   "credentials.volcengine.secretAccessKey",
   "credentials.caiyun.token",
   "credentials.deepl.apiKey",

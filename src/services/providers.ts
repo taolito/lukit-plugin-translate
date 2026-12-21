@@ -60,7 +60,7 @@ export const PROVIDERS: ProviderMeta[] = [
     shortName: "Bing",
     category: "free",
     badge: "免密钥 · 国内直连",
-    summary: "通过微软必应翻译网页接口（ttranslatev3）免密钥调用，国内直连可用。",
+    summary: "通过微软 Edge 内置免鉴权翻译接口直连调用，支持自动回退，国内直连可用。",
     requiresKey: false,
     fields: [],
   },
@@ -358,10 +358,14 @@ async function httpRequest(
 }
 
 function parseJsonSafe<T>(body: string, providerName: string): T {
+  const trimmed = body.trim();
+  if (!trimmed) {
+    throw new Error(`${providerName} 返回了空响应`);
+  }
   try {
-    return JSON.parse(body) as T;
+    return JSON.parse(trimmed) as T;
   } catch {
-    throw new Error(`${providerName} 返回了非 JSON 响应：${body.slice(0, 120)}`);
+    throw new Error(`${providerName} 返回了非 JSON 响应：${trimmed.slice(0, 120)}`);
   }
 }
 
@@ -601,12 +605,62 @@ async function fetchBingWebAuth(
   throw new Error(lastErr);
 }
 
-async function translateBingFree(
+async function translateBingEdge(
   lukit: LukitClient,
   text: string,
-  targetLang: LanguageCode
+  tl: string
 ): Promise<{ text: string; detectedSource?: string }> {
-  const tl = mapLangCode("bing_free", targetLang);
+  const url = `https://edge.microsoft.com/translate/translatetext?from=&to=${encodeURIComponent(tl)}&isEnterpriseClient=false`;
+  const payload = JSON.stringify([text]);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await httpRequest(lukit, {
+      url,
+      method: "POST",
+      headers: {
+        ...BROWSER_HEADERS,
+        "Content-Type": "application/json",
+      },
+      body: payload,
+      timeoutMs: 12000,
+    });
+
+    if (res.status === 429 && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 600));
+      continue;
+    }
+    if (!res.ok) {
+      throw new Error(`Edge 翻译接口请求失败 (HTTP ${res.status})`);
+    }
+    const parsed = parseJsonSafe<
+      Array<{
+        detectedLanguage?: { language?: string };
+        translations?: Array<{ text?: string }>;
+      }>
+    >(res.body, "Bing 翻译");
+
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error("Bing 翻译返回格式异常");
+    }
+    const first = parsed[0];
+    const translated = first?.translations?.[0]?.text;
+    if (!translated) {
+      throw new Error("Bing 翻译未返回有效译文");
+    }
+    return {
+      text: translated,
+      detectedSource: first?.detectedLanguage?.language,
+    };
+  }
+
+  throw new Error("Bing 翻译请求限流，请稍后重试");
+}
+
+async function translateBingWebFallback(
+  lukit: LukitClient,
+  text: string,
+  tl: string
+): Promise<{ text: string; detectedSource?: string }> {
   const hostOrder = ["https://cn.bing.com", "https://www.bing.com"];
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -651,10 +705,14 @@ async function translateBingFree(
       if (attempt === 0) continue;
       throw new Error(`Bing 翻译请求失败 (HTTP ${res.status})`);
     }
-    if (!res.ok) {
+    if (!res.ok || !res.body.trim()) {
       bingAuthCache = null;
       if (attempt === 0) continue;
-      throw new Error(`Bing 翻译请求失败 (HTTP ${res.status})`);
+      throw new Error(
+        res.ok
+          ? "Bing 翻译网页接口返回空响应（可能触发风控或区域跳转）"
+          : `Bing 翻译请求失败 (HTTP ${res.status})`
+      );
     }
 
     const parsed = parseJsonSafe<unknown>(res.body, "Bing 翻译");
@@ -685,6 +743,23 @@ async function translateBingFree(
   }
 
   throw new Error("Bing 翻译请求失败，请稍后重试");
+}
+
+async function translateBingFree(
+  lukit: LukitClient,
+  text: string,
+  targetLang: LanguageCode
+): Promise<{ text: string; detectedSource?: string }> {
+  const tl = mapLangCode("bing_free", targetLang);
+  try {
+    return await translateBingEdge(lukit, text, tl);
+  } catch (edgeErr) {
+    try {
+      return await translateBingWebFallback(lukit, text, tl);
+    } catch {
+      throw edgeErr instanceof Error ? edgeErr : new Error(String(edgeErr));
+    }
+  }
 }
 
 async function translateMyMemory(

@@ -340,6 +340,15 @@ select {
   color: var(--text-secondary);
 }
 
+.result-fallback {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-weight: 500;
+}
+
 .result-latency {
   font-size: 11px;
   padding: 1px 6px;

@@ -268,10 +268,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   onChange({ ...settings, debounceMs: Number(e.target.value) })
                 }
               >
-                <option value={200}>极速 (200 ms)</option>
-                <option value={320}>标准 (320 ms)</option>
-                <option value={500}>省流 (500 ms)</option>
-                <option value={800}>稳健 (800 ms)</option>
+                <option value={250}>极速 (250 ms)</option>
+                <option value={480}>标准 (480 ms，推荐防限流)</option>
+                <option value={700}>省流 (700 ms)</option>
+                <option value={1000}>稳健 (1000 ms)</option>
               </select>
             </label>
 

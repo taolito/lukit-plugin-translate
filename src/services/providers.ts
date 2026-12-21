@@ -39,6 +39,7 @@ export interface TranslateResult {
   text: string;
   detectedSource?: string;
   elapsedMs: number;
+  fallbackNotice?: string;
 }
 
 export const PROVIDERS: ProviderMeta[] = [
@@ -364,30 +365,172 @@ function parseJsonSafe<T>(body: string, providerName: string): T {
   }
 }
 
-// 缓存 Edge Bing Token（约 8 分钟有效）
+const BROWSER_HEADERS: Record<string, string> = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  Accept: "application/json, text/plain, */*",
+  "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+};
+
+// 缓存 Edge Bing Token（约 7 分钟有效）
 let bingTokenCache: { token: string; expiresAt: number } | null = null;
+
+// Google 端点限流冷却表（命中 429/403 后冷却 90 秒，自动切换其他端点）
+const googleEndpointCooldown = new Map<string, number>();
+const GOOGLE_COOLDOWN_MS = 90_000;
+
+// 内存 LRU 翻译缓存（避免重复打字、回删或重开窗口重复请求触发限流）
+interface CacheEntry {
+  result: TranslateResult;
+  expiresAt: number;
+}
+const translationCache = new Map<string, CacheEntry>();
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_MAX_SIZE = 200;
+
+function getCachedTranslation(key: string): TranslateResult | null {
+  const hit = translationCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    translationCache.delete(key);
+    return null;
+  }
+  translationCache.delete(key);
+  translationCache.set(key, hit);
+  return { ...hit.result, elapsedMs: 1 };
+}
+
+function setCachedTranslation(key: string, result: TranslateResult): void {
+  if (translationCache.size >= CACHE_MAX_SIZE) {
+    const oldestKey = translationCache.keys().next().value;
+    if (oldestKey) translationCache.delete(oldestKey);
+  }
+  translationCache.set(key, { result, expiresAt: Date.now() + CACHE_TTL_MS });
+}
+
+function parseGoogleChromeResponse(body: string): { text: string; detectedSource?: string } | null {
+  const data = parseJsonSafe<unknown>(body, "Google 翻译");
+  if (!Array.isArray(data) || data.length === 0) return null;
+  const first = data[0];
+  if (typeof first === "string" && first.trim()) {
+    return { text: first };
+  }
+  if (Array.isArray(first)) {
+    const parts: string[] = [];
+    let detectedSource: string | undefined;
+    for (const item of data) {
+      if (Array.isArray(item) && typeof item[0] === "string") {
+        parts.push(item[0]);
+        if (!detectedSource && typeof item[1] === "string") {
+          detectedSource = item[1];
+        }
+      }
+    }
+    const merged = parts.join("");
+    if (merged) return { text: merged, detectedSource };
+  }
+  return null;
+}
+
+function parseGoogleSingleResponse(body: string): { text: string; detectedSource?: string } | null {
+  const data = parseJsonSafe<unknown[]>(body, "Google 翻译");
+  const segments = Array.isArray(data[0]) ? (data[0] as unknown[][]) : [];
+  const translated = segments
+    .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
+    .join("");
+  if (!translated) return null;
+  const detectedSource = typeof data[2] === "string" ? data[2] : undefined;
+  return { text: translated, detectedSource };
+}
 
 async function translateGoogleFree(
   lukit: LukitClient,
   text: string,
   targetLang: LanguageCode
-): Promise<{ text: string; detectedSource?: string }> {
+): Promise<{ text: string; detectedSource?: string; fallbackNotice?: string }> {
   const tl = mapLangCode("google_free", targetLang);
-  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
-  const res = await httpRequest(lukit, { url, method: "GET" });
-  if (!res.ok) {
-    throw new Error(`Google 翻译请求失败 (HTTP ${res.status})`);
+  const q = encodeURIComponent(text);
+  const tlEnc = encodeURIComponent(tl);
+
+  const endpoints = [
+    {
+      id: "clients5_chrome",
+      url: `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${tlEnc}&q=${q}`,
+      parse: parseGoogleChromeResponse,
+    },
+    {
+      id: "googleapis_gtx",
+      url: `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${tlEnc}&dt=t&q=${q}`,
+      parse: parseGoogleSingleResponse,
+    },
+    {
+      id: "google_com_gtx",
+      url: `https://translate.google.com/translate_a/single?client=gtx&sl=auto&tl=${tlEnc}&dt=t&q=${q}`,
+      parse: parseGoogleSingleResponse,
+    },
+    {
+      id: "googleapis_chrome",
+      url: `https://translate.googleapis.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${tlEnc}&q=${q}`,
+      parse: parseGoogleChromeResponse,
+    },
+  ];
+
+  const now = Date.now();
+  const ordered = [
+    ...endpoints.filter((ep) => (googleEndpointCooldown.get(ep.id) ?? 0) <= now),
+    ...endpoints.filter((ep) => (googleEndpointCooldown.get(ep.id) ?? 0) > now),
+  ];
+
+  let lastStatus = 0;
+  let sawRateLimit = false;
+
+  for (const ep of ordered) {
+    try {
+      const res = await httpRequest(lukit, {
+        url: ep.url,
+        method: "GET",
+        headers: BROWSER_HEADERS,
+        timeoutMs: 10000,
+      });
+      if (res.status === 429 || res.status === 403) {
+        sawRateLimit = true;
+        lastStatus = res.status;
+        googleEndpointCooldown.set(ep.id, Date.now() + GOOGLE_COOLDOWN_MS);
+        continue;
+      }
+      if (!res.ok) {
+        lastStatus = res.status;
+        continue;
+      }
+      const parsed = ep.parse(res.body);
+      if (parsed?.text) {
+        googleEndpointCooldown.delete(ep.id);
+        return parsed;
+      }
+    } catch {
+      // 单端点网络异常时继续尝试下一个端点
+    }
   }
-  const data = parseJsonSafe<unknown[]>(res.body, "Google 翻译");
-  const segments = Array.isArray(data[0]) ? (data[0] as unknown[][]) : [];
-  const translated = segments
-    .map((seg) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
-    .join("");
-  if (!translated) {
-    throw new Error("Google 翻译未返回有效译文");
+
+  if (sawRateLimit) {
+    try {
+      const fallback = await translateBingFree(lukit, text, targetLang);
+      return {
+        ...fallback,
+        fallbackNotice: "Google 限流，已自动切换 Bing",
+      };
+    } catch {
+      throw new Error(
+        "Google 免费接口当前 IP 触发限流 (HTTP 429)，且备用接口暂不可用；请在设置中启用微软 Bing 或配置腾讯云/百度等 API 密钥"
+      );
+    }
   }
-  const detectedSource = typeof data[2] === "string" ? data[2] : undefined;
-  return { text: translated, detectedSource };
+
+  throw new Error(
+    lastStatus
+      ? `Google 翻译请求失败 (HTTP ${lastStatus})`
+      : "Google 翻译连接超时，请检查网络或切换国内直连引擎（如微软 Bing / 腾讯云）"
+  );
 }
 
 async function translateBingFree(
@@ -400,6 +543,7 @@ async function translateBingFree(
     const authRes = await httpRequest(lukit, {
       url: "https://edge.microsoft.com/translate/auth",
       method: "GET",
+      headers: BROWSER_HEADERS,
     });
     if (!authRes.ok || !authRes.body.trim()) {
       throw new Error(`Bing 翻译获取令牌失败 (HTTP ${authRes.status})`);
@@ -957,9 +1101,15 @@ export async function translateWithProvider(
   targetLang: LanguageCode,
   creds: ProviderCredentials
 ): Promise<TranslateResult> {
+  const cacheKey = `${providerId}|${sourceLang}|${targetLang}|${text}`;
+  const cached = getCachedTranslation(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const start = performance.now();
   const meta = getProviderMeta(providerId);
-  let out: { text: string; detectedSource?: string };
+  let out: { text: string; detectedSource?: string; fallbackNotice?: string };
 
   switch (providerId) {
     case "google_free":
@@ -1022,11 +1172,14 @@ export async function translateWithProvider(
       throw new Error(`未知翻译引擎：${String(providerId)}`);
   }
 
-  return {
+  const result: TranslateResult = {
     providerId,
     providerName: meta.shortName,
     text: out.text,
     detectedSource: out.detectedSource,
     elapsedMs: Math.max(1, Math.round(performance.now() - start)),
+    fallbackNotice: out.fallbackNotice,
   };
+  setCachedTranslation(cacheKey, result);
+  return result;
 }

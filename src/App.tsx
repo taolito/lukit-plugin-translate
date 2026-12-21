@@ -420,6 +420,11 @@ export const App: React.FC = () => {
                   <div className="result-card-head">
                     <div className="result-meta">
                       <span className="result-provider">{meta.name}</span>
+                      {run.status === "success" && run.result?.fallbackNotice && (
+                        <span className="result-fallback">
+                          {run.result.fallbackNotice}
+                        </span>
+                      )}
                       {run.status === "success" && run.result && (
                         <span className="result-latency">
                           {run.result.elapsedMs} ms

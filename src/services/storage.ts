@@ -72,7 +72,7 @@ export const DEFAULT_SETTINGS: TranslateSettings = {
   nativeLang: "zh-CN",
   targetLang: "en",
   enabledProviders: ["google_free"],
-  debounceMs: 320,
+  debounceMs: 480,
   autoCopyFirst: false,
   credentials: {
     tencent: { region: "ap-beijing" },

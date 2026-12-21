@@ -33,6 +33,12 @@ import {
   type TranslateSettings,
 } from "./services/storage";
 
+const TRIGGER_PREFIX_RE = /^(?:翻译|fanyi|fy|tr)\s+/i;
+
+function stripTriggerPrefix(raw: string): string {
+  return raw.replace(TRIGGER_PREFIX_RE, "");
+}
+
 interface ProviderRunState {
   providerId: ProviderId;
   status: "loading" | "success" | "error";
@@ -73,8 +79,9 @@ export const App: React.FC = () => {
       applyTheme(t.resolvedTheme, t.accent)
     );
     const offInput = lukit.onInput((val) => {
-      setQuery(val);
-      if (val.trim()) {
+      const cleaned = stripTriggerPrefix(val);
+      setQuery(cleaned);
+      if (cleaned.trim()) {
         setView("translate");
       }
     });

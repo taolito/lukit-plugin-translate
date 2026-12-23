@@ -63,7 +63,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     const enabled = settings.enabledProviders.includes(id);
     if (enabled) {
       if (settings.enabledProviders.length <= 1) {
-        lukit.ui.notify("至少需要保留一个启用的翻译引擎").catch(() => {});
         return;
       }
       onChange({

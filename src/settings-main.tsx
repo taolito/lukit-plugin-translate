@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { createLukitClient } from "@taolito/lukit-plugin-sdk";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -14,7 +14,6 @@ import "./style.css";
 const StandaloneSettings: React.FC = () => {
   const lukit = useMemo(() => createLukitClient(), []);
   const [settings, setSettings] = useState<TranslateSettings>(DEFAULT_SETTINGS);
-  const notifyTimerRef = useRef<number | null>(null);
 
   const reloadSettings = useCallback(() => {
     loadSettings(lukit).then(setSettings).catch(() => {});
@@ -27,9 +26,17 @@ const StandaloneSettings: React.FC = () => {
         document.documentElement.style.setProperty("--accent", accent);
       }
     };
+    const offEnter = lukit.onEnter((ev) =>
+      applyTheme(ev.theme.resolvedTheme, ev.theme.accent)
+    );
     const offTheme = lukit.onThemeChange((t) =>
       applyTheme(t.resolvedTheme, t.accent)
     );
+    const offLifecycle = lukit.onLifecycle((ev) => {
+      if (ev.state === "shown") {
+        reloadSettings();
+      }
+    });
     lukit.theme
       .get()
       .then((t) => applyTheme(t.resolvedTheme, t.accent))
@@ -37,12 +44,6 @@ const StandaloneSettings: React.FC = () => {
 
     reloadSettings();
 
-    const onMessage = (event: MessageEvent) => {
-      const msg = event.data;
-      if (msg && typeof msg === "object" && msg.type === "lukit:lifecycle" && msg.state === "shown") {
-        reloadSettings();
-      }
-    };
     const onStorage = (event: StorageEvent) => {
       if (event.key === LOCAL_STORAGE_KEY) {
         reloadSettings();
@@ -50,15 +51,14 @@ const StandaloneSettings: React.FC = () => {
     };
     const onFocus = () => reloadSettings();
 
-    window.addEventListener("message", onMessage);
     window.addEventListener("storage", onStorage);
     window.addEventListener("focus", onFocus);
 
     return () => {
-      if (notifyTimerRef.current) window.clearTimeout(notifyTimerRef.current);
-      window.removeEventListener("message", onMessage);
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("focus", onFocus);
+      offEnter();
+      offLifecycle();
       offTheme();
       lukit.dispose();
     };
@@ -68,14 +68,7 @@ const StandaloneSettings: React.FC = () => {
     (next: TranslateSettings) => {
       setSettings(next);
       // 立即持久化，避免用户开启开关后立刻关闭设置页导致防抖写入丢失
-      saveSettings(lukit, next)
-        .then(() => {
-          if (notifyTimerRef.current) window.clearTimeout(notifyTimerRef.current);
-          notifyTimerRef.current = window.setTimeout(() => {
-            lukit.ui.notify("翻译设置已保存").catch(() => {});
-          }, 350);
-        })
-        .catch(() => {});
+      saveSettings(lukit, next).catch(() => {});
     },
     [lukit]
   );

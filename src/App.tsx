@@ -75,10 +75,34 @@ export const App: React.FC = () => {
       }
     };
 
+    const offEnter = lukit.onEnter((ev) => {
+      applyTheme(ev.theme.resolvedTheme, ev.theme.accent);
+      if (ev.route === "/settings" || ev.route === "settings") {
+        setView("settings");
+      } else {
+        setView("translate");
+      }
+      const att =
+        ev.attachment && typeof ev.attachment === "object"
+          ? (ev.attachment as { kind?: unknown; text?: unknown })
+          : null;
+      const attText =
+        att && att.kind === "text" && typeof att.text === "string"
+          ? att.text.trim()
+          : "";
+      const raw = ev.input.value.trim() || attText;
+      if (raw) {
+        const cleaned = stripTriggerPrefix(raw);
+        setQuery(cleaned);
+        if (cleaned.trim()) {
+          setView("translate");
+        }
+      }
+    });
     const offTheme = lukit.onThemeChange((t) =>
       applyTheme(t.resolvedTheme, t.accent)
     );
-    const offInput = lukit.onInput((val) => {
+    const offInput = lukit.onInput((val, _meta) => {
       const cleaned = stripTriggerPrefix(val);
       setQuery(cleaned);
       if (cleaned.trim()) {
@@ -130,12 +154,11 @@ export const App: React.FC = () => {
     refreshSettings();
 
     // 当从插件详情独立设置页修改配置后切回主插件（LRU 保活实例唤醒），立即重新同步最新配置
-    const onMessage = (event: MessageEvent) => {
-      const msg = event.data;
-      if (msg && typeof msg === "object" && msg.type === "lukit:lifecycle" && msg.state === "shown") {
+    const offLifecycle = lukit.onLifecycle((ev) => {
+      if (ev.state === "shown") {
         refreshSettings();
       }
-    };
+    });
     const onStorage = (event: StorageEvent) => {
       if (event.key === LOCAL_STORAGE_KEY) {
         refreshSettings();
@@ -143,14 +166,14 @@ export const App: React.FC = () => {
     };
     const onFocus = () => refreshSettings();
 
-    window.addEventListener("message", onMessage);
     window.addEventListener("storage", onStorage);
     window.addEventListener("focus", onFocus);
 
     return () => {
-      window.removeEventListener("message", onMessage);
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("focus", onFocus);
+      offEnter();
+      offLifecycle();
       offTheme();
       offInput();
       offRoute();
@@ -304,7 +327,6 @@ export const App: React.FC = () => {
   const handleCopy = async (text: string, id: string) => {
     try {
       await lukit.clipboard.write(text);
-      await lukit.ui.notify("已复制译文");
     } catch {
       await navigator.clipboard?.writeText(text).catch(() => {});
     }
@@ -333,8 +355,6 @@ export const App: React.FC = () => {
       const { text } = await lukit.clipboard.read();
       if (text?.trim()) {
         setQuery(text.trim());
-      } else {
-        await lukit.ui.notify("剪贴板暂无可翻译文本");
       }
     } catch {
       const text = await navigator.clipboard?.readText().catch(() => "");
